@@ -54,6 +54,8 @@ declare global {
           reconnectPeriod?: number;
           connectTimeout?: number;
           keepalive?: number;
+          reschedulePings?: boolean;
+          timerVariant?: 'auto' | 'worker' | 'native';
         }
       ) => MqttClientLike;
     };
@@ -796,7 +798,7 @@ export function saveAuthSession(user: AuthUser | null) {
   }
 }
 
-// ---------- MQTT Sync Manager Singleton ----------
+// ---------- MQTT Sync Manager Singleton (Dual-Broker Active Mesh) ----------
 type StoreListener = (store: MqttDatabaseStore) => void;
 type StatusListener = (status: {
   connectionState: MqttConnectionState;
@@ -806,25 +808,125 @@ type StatusListener = (status: {
   lastSyncedAt: string | null;
 }) => void;
 
+interface BrokerSlot {
+  index: number;
+  url: string;
+  client: MqttClientLike | null;
+  connected: boolean;
+  subscribed: boolean;
+  connecting: boolean;
+  retryCount: number;
+  lastActivityAt: number;
+  connectTimeoutTimer: ReturnType<typeof setTimeout> | null;
+  reconnectTimer: ReturnType<typeof setTimeout> | null;
+  postSubscribeFlushTimer: ReturnType<typeof setTimeout> | null;
+  seedCheckTimer: ReturnType<typeof setTimeout> | null;
+  receivedModules: Set<MqttModuleTopic>;
+  dirtyTopics: Set<MqttModuleTopic>;
+  lastError: string | null;
+}
+
+const PUBLISH_ACK_TIMEOUT_MS = 5000;
+const MAX_SAFE_MQTT_PAYLOAD_BYTES = 700_000;
+const MAX_CLOCK_AHEAD_CLAMP_MS = 30 * 24 * 60 * 60 * 1000;
+const BROADCAST_CHANNEL_NAME = 'app_warga_rw05_sync_v1_bc';
+const utf8Decoder = typeof TextDecoder !== 'undefined' ? new TextDecoder('utf-8') : null;
+
+function decodeMqttPayloadText(rawPayload: any): string {
+  if (typeof rawPayload === 'string') return rawPayload;
+  if (rawPayload instanceof Uint8Array && utf8Decoder) {
+    return utf8Decoder.decode(rawPayload);
+  }
+  if (rawPayload && typeof rawPayload.toString === 'function') {
+    const str = rawPayload.toString('utf8');
+    if (typeof str === 'string') return str;
+  }
+  return String(rawPayload || '');
+}
+
+function getValidWargaSecondaryKey(w: Warga): string | null {
+  const kk = String(w?.noKK || '').trim();
+  if (/^\d{16}$/.test(kk) && !/^0+$/.test(kk)) {
+    return `kk_${kk}`;
+  }
+  return null;
+}
+
 class MqttSyncEngine {
+  private readonly instanceId = `inst_${Math.random().toString(36).slice(2, 9)}_${Date.now().toString(36)}`;
   private store: MqttDatabaseStore;
-  private dirtyTopics: Set<MqttModuleTopic>;
-  private client: MqttClientLike | null = null;
-  private brokerIndex = 0;
-  private activeBrokerUrl: string | null = null;
+  private globalDirtyTopics: Set<MqttModuleTopic>;
+  private slots: BrokerSlot[];
   private connectionState: MqttConnectionState = 'syncing';
   private lastError: string | null = null;
   private initialized = false;
-  private hasReceivedBrokerAccounts = false;
-  private seedCheckTimer: ReturnType<typeof setTimeout> | null = null;
-  private connectTimeoutTimer: ReturnType<typeof setTimeout> | null = null;
-  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private maxKnownTimestampMs = 0;
+  private publishInFlightCount = 0;
+  private lastForegroundResumeAt = 0;
   private storeListeners = new Set<StoreListener>();
   private statusListeners = new Set<StatusListener>();
+  private broadcastChannel: BroadcastChannel | null = null;
+  private healthIntervalTimer: ReturnType<typeof setInterval> | null = null;
 
   constructor() {
     this.store = this.loadStoreFromLocal();
-    this.dirtyTopics = this.loadDirtyFromLocal();
+    this.globalDirtyTopics = this.loadDirtyFromLocal();
+    this.absorbStoreTimestamps(this.store);
+    this.slots = MQTT_BROKERS.map((url, index) => ({
+      index,
+      url,
+      client: null,
+      connected: false,
+      subscribed: false,
+      connecting: false,
+      retryCount: 0,
+      lastActivityAt: 0,
+      connectTimeoutTimer: null,
+      reconnectTimer: null,
+      postSubscribeFlushTimer: null,
+      seedCheckTimer: null,
+      receivedModules: new Set<MqttModuleTopic>(),
+      dirtyTopics: new Set<MqttModuleTopic>(this.globalDirtyTopics),
+      lastError: null,
+    }));
+  }
+
+  private clampRemoteTimestamp(ms: number): number {
+    if (!Number.isFinite(ms) || ms <= 0) return 0;
+    const ceiling = Date.now() + MAX_CLOCK_AHEAD_CLAMP_MS;
+    return ms <= ceiling ? ms : 0;
+  }
+
+  private bumpObservedTimestamp(iso?: string | null) {
+    const ms = this.clampRemoteTimestamp(toMs(iso));
+    if (ms > this.maxKnownTimestampMs) {
+      this.maxKnownTimestampMs = ms;
+    }
+  }
+
+  private absorbStoreTimestamps(store: MqttDatabaseStore) {
+    this.bumpObservedTimestamp(store.settings?.updatedAt);
+    this.bumpObservedTimestamp(store.settings?.pengaturanKas?.updatedAt);
+    for (const w of store.warga) this.bumpObservedTimestamp(w.updatedAt);
+    for (const t of store.transactions) this.bumpObservedTimestamp(t.updatedAt);
+    for (const b of store.bantuan) this.bumpObservedTimestamp(b.updatedAt);
+    for (const p of store.pengumuman) this.bumpObservedTimestamp(p.updatedAt);
+    for (const d of store.dokumen) this.bumpObservedTimestamp(d.updatedAt);
+    for (const l of store.laporan) this.bumpObservedTimestamp(l.updatedAt);
+    for (const a of store.accounts) this.bumpObservedTimestamp(a.updatedAt);
+    for (const n of store.notifications) this.bumpObservedTimestamp(n.createdAt);
+    for (const g of store.audit_logs) this.bumpObservedTimestamp(g.createdAt);
+    for (const key of Object.keys(store.tombstones) as (keyof TombstonesMap)[]) {
+      for (const t of store.tombstones[key] || []) {
+        this.bumpObservedTimestamp(t.deletedAt);
+      }
+    }
+  }
+
+  private nextSafeTimestampIso(): string {
+    const nextMs = Math.max(Date.now(), this.maxKnownTimestampMs + 10);
+    this.maxKnownTimestampMs = nextMs;
+    return new Date(nextMs).toISOString();
   }
 
   private loadStoreFromLocal(): MqttDatabaseStore {
@@ -896,10 +998,10 @@ class MqttSyncEngine {
 
   private saveDirtyToLocal() {
     try {
-      if (this.dirtyTopics.size === 0) {
+      if (this.globalDirtyTopics.size === 0) {
         localStorage.removeItem(STORAGE_DIRTY_KEY);
       } else {
-        localStorage.setItem(STORAGE_DIRTY_KEY, JSON.stringify(Array.from(this.dirtyTopics)));
+        localStorage.setItem(STORAGE_DIRTY_KEY, JSON.stringify(Array.from(this.globalDirtyTopics)));
       }
     } catch {
       // ignore storage errors
@@ -916,7 +1018,38 @@ class MqttSyncEngine {
     }
   }
 
+  private recomputeConnectionState() {
+    const isBrowserOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
+    if (isBrowserOffline) {
+      this.connectionState = 'offline';
+      return;
+    }
+    const readySlots = this.slots.filter((s) => s.connected && s.subscribed);
+    const anyConnecting = this.slots.some((s) => s.connecting || (s.connected && !s.subscribed));
+
+    if (readySlots.length === 0) {
+      this.connectionState = anyConnecting ? 'syncing' : 'offline';
+      return;
+    }
+
+    if (this.publishInFlightCount > 0 || this.globalDirtyTopics.size > 0) {
+      this.connectionState = 'syncing';
+      return;
+    }
+
+    this.connectionState = 'connected';
+    this.lastError = null;
+  }
+
+  private getActiveBrokerUrl(): string | null {
+    const ready = this.slots.find((s) => s.connected && s.subscribed);
+    if (ready) return ready.url;
+    const connected = this.slots.find((s) => s.connected || s.connecting);
+    return connected ? connected.url : MQTT_BROKERS[0];
+  }
+
   private notifyStatus() {
+    this.recomputeConnectionState();
     const snapshot = this.getStatus();
     for (const cb of this.statusListeners) {
       try {
@@ -934,9 +1067,9 @@ class MqttSyncEngine {
   public getStatus() {
     return {
       connectionState: this.connectionState,
-      brokerUrl: this.activeBrokerUrl,
+      brokerUrl: this.getActiveBrokerUrl(),
       error: this.lastError,
-      pendingTopics: this.dirtyTopics.size,
+      pendingTopics: this.globalDirtyTopics.size,
       lastSyncedAt: this.store.lastSyncedAt || null,
     };
   }
@@ -961,58 +1094,247 @@ class MqttSyncEngine {
     if (this.initialized) return;
     this.initialized = true;
 
+    if (typeof BroadcastChannel !== 'undefined') {
+      try {
+        this.broadcastChannel = new BroadcastChannel(BROADCAST_CHANNEL_NAME);
+        this.broadcastChannel.onmessage = (ev) => {
+          const data = ev?.data;
+          if (!data || data.senderId === this.instanceId) return;
+          if (data.type === 'store_updated') {
+            const localLatest = this.loadStoreFromLocal();
+            this.mergeStoreSnapshot(localLatest);
+          }
+        };
+      } catch {
+        this.broadcastChannel = null;
+      }
+    }
+
     if (typeof window !== 'undefined') {
       window.addEventListener('online', () => {
-        if (!this.client?.connected) {
-          this.connectBroker(this.brokerIndex);
-        } else {
-          void this.flushDirtyTopics();
-        }
+        this.handleForegroundResume();
       });
       window.addEventListener('offline', () => {
-        this.connectionState = 'offline';
+        this.slots.forEach((s) => {
+          s.connected = false;
+          s.subscribed = false;
+        });
         this.lastError = 'Perangkat sedang offline. Perubahan disimpan di antrean lokal.';
         this.notifyStatus();
       });
+      window.addEventListener('focus', () => {
+        this.handleForegroundResume();
+      });
+      window.addEventListener('pageshow', () => {
+        this.handleForegroundResume();
+      });
+      window.addEventListener('storage', (ev) => {
+        if (ev.key === STORAGE_STORE_KEY && ev.newValue) {
+          const localLatest = this.loadStoreFromLocal();
+          this.mergeStoreSnapshot(localLatest);
+        }
+      });
     }
 
-    this.connectBroker(0);
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', () => {
+        if (!document.hidden) {
+          this.handleForegroundResume();
+        }
+      });
+    }
+
+    // Periodic guard to ensure both primary & backup brokers recover cleanly on mobile/tablet
+    this.healthIntervalTimer = setInterval(() => {
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      if (typeof document !== 'undefined' && document.hidden) return;
+      for (const slot of this.slots) {
+        if (!slot.client && !slot.connecting && !slot.reconnectTimer) {
+          this.connectSlot(slot);
+        } else if (slot.client && !slot.client.connected && !slot.connecting && !slot.reconnectTimer) {
+          this.scheduleSlotReconnect(slot, 1000, 'Koneksi MQTT terhenti di latar belakang.');
+        }
+      }
+    }, 20000);
+
+    // Connect BOTH primary (EMQX) and backup (HiveMQ) brokers simultaneously
+    // so tablet & other devices never get stuck on separate disconnected brokers.
+    for (const slot of this.slots) {
+      this.connectSlot(slot);
+    }
+  }
+
+  private mergeStoreSnapshot(remoteStore: MqttDatabaseStore) {
+    let changed = false;
+    const mergedTombstones = mergeTombstoneMaps(this.store.tombstones, remoteStore.tombstones);
+    const mergedWarga = mergeModuleLists(
+      this.store.warga,
+      remoteStore.warga,
+      mergedTombstones.warga,
+      getValidWargaSecondaryKey
+    );
+    const mergedTx = mergeModuleLists(
+      this.store.transactions,
+      remoteStore.transactions,
+      mergedTombstones.transactions
+    );
+    const mergedBantuan = mergeModuleLists(
+      this.store.bantuan,
+      remoteStore.bantuan,
+      mergedTombstones.bantuan
+    );
+    const mergedPengumuman = mergeModuleLists(
+      this.store.pengumuman,
+      remoteStore.pengumuman,
+      mergedTombstones.pengumuman
+    );
+    const mergedDokumen = mergeModuleLists(
+      this.store.dokumen,
+      remoteStore.dokumen,
+      mergedTombstones.dokumen
+    );
+    const mergedLaporan = mergeModuleLists(
+      this.store.laporan,
+      remoteStore.laporan,
+      mergedTombstones.laporan
+    );
+    const mergedAccounts = mergeAccountsWithSeeds(
+      this.store.accounts,
+      remoteStore.accounts,
+      mergedTombstones.accounts
+    );
+    const mergedNotifications = mergeNotificationsList(
+      this.store.notifications,
+      remoteStore.notifications
+    );
+    const mergedAudit = mergeAuditLogsList(this.store.audit_logs, remoteStore.audit_logs);
+
+    let nextSettings = this.store.settings;
+    if (toMs(remoteStore.settings?.updatedAt) > toMs(this.store.settings?.updatedAt)) {
+      nextSettings = remoteStore.settings;
+      changed = true;
+    }
+
+    if (
+      mergedWarga.length !== this.store.warga.length ||
+      mergedTx.length !== this.store.transactions.length ||
+      mergedBantuan.length !== this.store.bantuan.length ||
+      mergedPengumuman.length !== this.store.pengumuman.length ||
+      mergedDokumen.length !== this.store.dokumen.length ||
+      mergedLaporan.length !== this.store.laporan.length ||
+      mergedAccounts.length !== this.store.accounts.length ||
+      mergedNotifications.length !== this.store.notifications.length ||
+      changed
+    ) {
+      changed = true;
+    }
+
+    // Always accept merged snapshot cleanly if remote had newer items
+    this.store = {
+      ...this.store,
+      warga: mergedWarga,
+      transactions: mergedTx,
+      bantuan: mergedBantuan,
+      pengumuman: mergedPengumuman,
+      dokumen: mergedDokumen,
+      laporan: mergedLaporan,
+      accounts: mergedAccounts,
+      settings: nextSettings,
+      notifications: mergedNotifications,
+      audit_logs: mergedAudit,
+      tombstones: mergedTombstones,
+    };
+    this.absorbStoreTimestamps(this.store);
+    if (changed) {
+      this.notifyStore();
+      this.notifyStatus();
+    }
+  }
+
+  public handleForegroundResume() {
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+    const now = Date.now();
+    if (now - this.lastForegroundResumeAt < 1200) return;
+    this.lastForegroundResumeAt = now;
+
+    for (const slot of this.slots) {
+      if (slot.connecting) continue;
+      const isStale = slot.connected && slot.lastActivityAt > 0 && now - slot.lastActivityAt > 45000;
+      if (!slot.client || !slot.client.connected || isStale) {
+        this.connectSlot(slot);
+      } else if (slot.connected) {
+        // Re-subscribe to pull any retained updates missed while tablet slept
+        try {
+          slot.client.subscribe(`${MQTT_TOPIC_PREFIX}#`, { qos: 1 }, (err) => {
+            if (err) {
+              this.connectSlot(slot);
+              return;
+            }
+            slot.subscribed = true;
+            slot.lastActivityAt = Date.now();
+            if (slot.dirtyTopics.size > 0) {
+              setTimeout(() => {
+                void this.flushSlotDirtyTopics(slot);
+              }, 500);
+            }
+            this.notifyStatus();
+          });
+        } catch {
+          this.connectSlot(slot);
+        }
+      }
+    }
   }
 
   public reconnectNow() {
-    this.brokerIndex = 0;
-    this.connectBroker(0);
+    for (const slot of this.slots) {
+      slot.retryCount = 0;
+      this.connectSlot(slot);
+    }
   }
 
-  private cleanupClient() {
-    if (this.seedCheckTimer) {
-      clearTimeout(this.seedCheckTimer);
-      this.seedCheckTimer = null;
+  private clearSlotTimers(slot: BrokerSlot) {
+    if (slot.connectTimeoutTimer) {
+      clearTimeout(slot.connectTimeoutTimer);
+      slot.connectTimeoutTimer = null;
     }
-    if (this.connectTimeoutTimer) {
-      clearTimeout(this.connectTimeoutTimer);
-      this.connectTimeoutTimer = null;
+    if (slot.reconnectTimer) {
+      clearTimeout(slot.reconnectTimer);
+      slot.reconnectTimer = null;
     }
-    if (this.reconnectTimer) {
-      clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = null;
+    if (slot.postSubscribeFlushTimer) {
+      clearTimeout(slot.postSubscribeFlushTimer);
+      slot.postSubscribeFlushTimer = null;
     }
-    if (this.client) {
+    if (slot.seedCheckTimer) {
+      clearTimeout(slot.seedCheckTimer);
+      slot.seedCheckTimer = null;
+    }
+  }
+
+  private teardownSlotClient(slot: BrokerSlot) {
+    this.clearSlotTimers(slot);
+    slot.connected = false;
+    slot.subscribed = false;
+    slot.connecting = false;
+    const oldClient = slot.client;
+    slot.client = null;
+    if (oldClient) {
       try {
-        this.client.removeAllListeners?.();
-        this.client.end(true);
+        // Keep an error listener attached so async WebSocket close/error events
+        // never throw an Unhandled 'error' event inside mqtt.min.js
+        oldClient.on('error', () => {});
+        oldClient.end(true);
       } catch {
         // ignore close error
       }
-      this.client = null;
     }
   }
 
-  private connectBroker(index: number) {
-    this.cleanupClient();
+  private connectSlot(slot: BrokerSlot) {
+    this.teardownSlotClient(slot);
 
     if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-      this.connectionState = 'offline';
       this.lastError = 'Tidak ada koneksi internet. Mode Offline aktif.';
       this.notifyStatus();
       return;
@@ -1020,152 +1342,212 @@ class MqttSyncEngine {
 
     const mqttLib = typeof window !== 'undefined' ? window.mqtt : undefined;
     if (!mqttLib || typeof mqttLib.connect !== 'function') {
-      this.connectionState = 'offline';
       this.lastError = 'Library sinkronisasi MQTT belum termuat di browser.';
       this.notifyStatus();
-      this.reconnectTimer = setTimeout(() => this.connectBroker(index), 3000);
+      slot.reconnectTimer = setTimeout(() => this.connectSlot(slot), 3000);
       return;
     }
 
-    const url = MQTT_BROKERS[index % MQTT_BROKERS.length];
-    this.brokerIndex = index % MQTT_BROKERS.length;
-    this.activeBrokerUrl = url;
-    this.connectionState = 'syncing';
-    this.lastError = null;
+    slot.connecting = true;
+    slot.receivedModules.clear();
+    slot.lastError = null;
     this.notifyStatus();
 
-    const clientId = `rw05_${Math.random().toString(36).slice(2, 10)}_${Date.now().toString(36)}`;
+    const clientId = `rw05_b${slot.index}_${Math.random().toString(36).slice(2, 8)}_${Date.now().toString(36)}`;
     let client: MqttClientLike;
     try {
-      client = mqttLib.connect(url, {
+      client = mqttLib.connect(slot.url, {
         clientId,
         clean: true,
-        reconnectPeriod: 0, // we handle failover explicitly
-        connectTimeout: 8000,
-        keepalive: 30,
+        reconnectPeriod: 0,
+        connectTimeout: 8500,
+        keepalive: 20,
+        reschedulePings: true,
+        timerVariant: 'native',
       });
     } catch (err: any) {
-      this.handleBrokerFailure(index, err?.message || 'Gagal membuka koneksi WSS MQTT.');
+      this.scheduleSlotReconnect(slot, 2000, err?.message || 'Gagal membuka koneksi WSS MQTT.');
       return;
     }
 
-    this.client = client;
+    slot.client = client;
 
-    this.connectTimeoutTimer = setTimeout(() => {
-      if (!client.connected) {
-        this.handleBrokerFailure(index, `Timeout menghubungkan ke broker ${url}`);
+    slot.connectTimeoutTimer = setTimeout(() => {
+      if (slot.client === client && !client.connected) {
+        this.scheduleSlotReconnect(slot, 1800, `Timeout menghubungkan ke broker ${slot.url}`);
       }
-    }, 9000);
+    }, 9500);
 
     client.on('connect', () => {
-      if (this.client !== client) return;
-      if (this.connectTimeoutTimer) {
-        clearTimeout(this.connectTimeoutTimer);
-        this.connectTimeoutTimer = null;
+      if (slot.client !== client) return;
+      if (slot.connectTimeoutTimer) {
+        clearTimeout(slot.connectTimeoutTimer);
+        slot.connectTimeoutTimer = null;
       }
-      this.lastError = null;
-      this.connectionState = this.dirtyTopics.size > 0 ? 'syncing' : 'connected';
+      slot.connecting = false;
+      slot.connected = true;
+      slot.retryCount = 0;
+      slot.lastActivityAt = Date.now();
+      slot.lastError = null;
       this.notifyStatus();
 
       client.subscribe(`${MQTT_TOPIC_PREFIX}#`, { qos: 1 }, (subErr) => {
-        if (this.client !== client) return;
+        if (slot.client !== client) return;
         if (subErr) {
-          this.lastError = `Gagal subscribe topik sinkronisasi: ${subErr.message}`;
-          this.notifyStatus();
+          slot.lastError = `Gagal subscribe topik sinkronisasi: ${subErr.message}`;
+          this.scheduleSlotReconnect(slot, 2500, slot.lastError);
           return;
         }
 
-        // Flush any dirty offline topics right away
-        if (this.dirtyTopics.size > 0) {
-          void this.flushDirtyTopics();
+        slot.subscribed = true;
+        slot.lastActivityAt = Date.now();
+        this.notifyStatus();
+
+        // Wait briefly (650ms) so broker's retained messages arrive & merge first
+        // before flushing offline edits, preventing stale snapshot overwrites.
+        if (slot.dirtyTopics.size > 0) {
+          if (slot.postSubscribeFlushTimer) clearTimeout(slot.postSubscribeFlushTimer);
+          slot.postSubscribeFlushTimer = setTimeout(() => {
+            if (slot.client !== client || !client.connected) return;
+            void this.flushSlotDirtyTopics(slot);
+          }, 650);
         }
 
-        // After 1500ms, if broker didn't have retained accounts yet, seed the 9 initial accounts
-        if (this.seedCheckTimer) clearTimeout(this.seedCheckTimer);
-        this.seedCheckTimer = setTimeout(() => {
-          if (this.client !== client || !client.connected) return;
-          if (!this.hasReceivedBrokerAccounts) {
-            void this.publishTopics(['accounts']);
+        // After 1800ms, seed/heal any local non-empty modules or accounts missing on this broker
+        if (slot.seedCheckTimer) clearTimeout(slot.seedCheckTimer);
+        slot.seedCheckTimer = setTimeout(() => {
+          if (slot.client !== client || !client.connected) return;
+          const missingTopics = this.getMissingNonEmptyModulesForSlot(slot);
+          if (missingTopics.length > 0) {
+            void this.publishTopicsToSlot(slot, missingTopics);
           }
-        }, 1500);
+        }, 1800);
       });
     });
 
     client.on('message', (topic: string, rawPayload: any) => {
-      if (this.client !== client) return;
+      if (slot.client !== client) return;
+      slot.lastActivityAt = Date.now();
       if (!topic || !topic.startsWith(MQTT_TOPIC_PREFIX)) return;
       const mod = topic.slice(MQTT_TOPIC_PREFIX.length) as MqttModuleTopic;
       if (!ALL_MODULE_TOPICS.includes(mod)) return;
 
       try {
-        const text =
-          typeof rawPayload === 'string'
-            ? rawPayload
-            : rawPayload?.toString
-            ? rawPayload.toString('utf8')
-            : String(rawPayload || '');
+        const text = decodeMqttPayloadText(rawPayload);
         if (!text || !text.trim()) return;
         const parsed = JSON.parse(text);
+        slot.receivedModules.add(mod);
+        if (parsed?.senderId && parsed.senderId === this.instanceId) {
+          return;
+        }
         this.handleIncomingModulePayload(mod, parsed);
       } catch (err) {
         console.warn(`Gagal parse payload MQTT (${topic}):`, err);
       }
     });
 
+    client.on('packetsend', () => {
+      if (slot.client === client) slot.lastActivityAt = Date.now();
+    });
+
+    client.on('packetreceive', () => {
+      if (slot.client === client) slot.lastActivityAt = Date.now();
+    });
+
     client.on('error', (err: any) => {
-      if (this.client !== client) return;
-      this.handleBrokerFailure(index, err?.message || 'Koneksi broker MQTT terganggu.');
+      if (slot.client !== client) return;
+      this.scheduleSlotReconnect(
+        slot,
+        undefined,
+        err?.message || `Koneksi broker ${slot.url} terganggu.`
+      );
     });
 
     client.on('close', () => {
-      if (this.client !== client) return;
-      this.handleBrokerFailure(index, 'Koneksi MQTT terputus.');
+      if (slot.client !== client) return;
+      this.scheduleSlotReconnect(slot, undefined, `Koneksi ${slot.url} terputus.`);
     });
 
     client.on('offline', () => {
-      if (this.client !== client) return;
-      this.connectionState = 'offline';
+      if (slot.client !== client) return;
+      slot.connected = false;
+      slot.subscribed = false;
       this.notifyStatus();
     });
   }
 
-  private handleBrokerFailure(failedIndex: number, reason: string) {
-    if (this.connectTimeoutTimer) {
-      clearTimeout(this.connectTimeoutTimer);
-      this.connectTimeoutTimer = null;
-    }
-    if (this.client) {
-      try {
-        this.client.removeAllListeners?.();
-        this.client.end(true);
-      } catch {
-        // ignore
-      }
-      this.client = null;
+  private scheduleSlotReconnect(slot: BrokerSlot, explicitDelayMs?: number, reason?: string) {
+    this.teardownSlotClient(slot);
+    if (reason) slot.lastError = reason;
+
+    const isOnline = typeof navigator === 'undefined' ? true : navigator.onLine !== false;
+    if (!isOnline) {
+      this.lastError = 'Perangkat sedang offline. Perubahan disimpan di antrean lokal.';
+      this.notifyStatus();
+      return;
     }
 
-    const nextIndex = (failedIndex + 1) % MQTT_BROKERS.length;
-    const isOnline = typeof navigator === 'undefined' ? true : navigator.onLine !== false;
-    this.connectionState = isOnline ? 'syncing' : 'offline';
-    this.lastError = isOnline ? null : reason;
+    const delay =
+      explicitDelayMs ?? Math.min(12000, 1200 * Math.pow(1.6, Math.min(slot.retryCount, 5)));
+    slot.retryCount += 1;
+
+    // Only surface an error message if ALL brokers are currently down
+    const anyConnected = this.slots.some((s) => s.connected && s.subscribed);
+    if (!anyConnected && reason) {
+      this.lastError = null; // still syncing while reconnecting
+    }
     this.notifyStatus();
 
-    if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
-    const delay = nextIndex === 0 ? 4000 : 1200; // switch quickly from EMQX -> HiveMQ
-    this.reconnectTimer = setTimeout(() => {
-      this.connectBroker(nextIndex);
+    slot.reconnectTimer = setTimeout(() => {
+      this.connectSlot(slot);
     }, delay);
+  }
+
+  private getMissingNonEmptyModulesForSlot(slot: BrokerSlot): MqttModuleTopic[] {
+    const missing: MqttModuleTopic[] = [];
+    if (!slot.receivedModules.has('accounts')) missing.push('accounts');
+    if (
+      !slot.receivedModules.has('settings') &&
+      toMs(this.store.settings?.updatedAt) > toMs(SEED_TIMESTAMP)
+    ) {
+      missing.push('settings');
+    }
+    if (!slot.receivedModules.has('warga') && this.store.warga.length > 0) missing.push('warga');
+    if (!slot.receivedModules.has('transactions') && this.store.transactions.length > 0) {
+      missing.push('transactions');
+    }
+    if (!slot.receivedModules.has('bantuan') && this.store.bantuan.length > 0) {
+      missing.push('bantuan');
+    }
+    if (!slot.receivedModules.has('pengumuman') && this.store.pengumuman.length > 0) {
+      missing.push('pengumuman');
+    }
+    if (!slot.receivedModules.has('dokumen') && this.store.dokumen.length > 0) {
+      missing.push('dokumen');
+    }
+    if (!slot.receivedModules.has('laporan') && this.store.laporan.length > 0) {
+      missing.push('laporan');
+    }
+    if (!slot.receivedModules.has('notifications') && this.store.notifications.length > 0) {
+      missing.push('notifications');
+    }
+    const hasTombstones = Object.values(this.store.tombstones).some((arr) => arr.length > 0);
+    if (!slot.receivedModules.has('tombstones') && hasTombstones) {
+      missing.push('tombstones');
+    }
+    return missing;
   }
 
   private handleIncomingModulePayload(mod: MqttModuleTopic, payload: any) {
     let changed = false;
+    this.bumpObservedTimestamp(payload?.updatedAt);
 
     if (mod === 'tombstones' && payload?.map) {
       const merged = mergeTombstoneMaps(this.store.tombstones, payload.map);
       this.store = {
         ...this.store,
         tombstones: merged,
-        warga: mergeModuleLists(this.store.warga, [], merged.warga),
+        warga: mergeModuleLists(this.store.warga, [], merged.warga, getValidWargaSecondaryKey),
         transactions: mergeModuleLists(this.store.transactions, [], merged.transactions),
         bantuan: mergeModuleLists(this.store.bantuan, [], merged.bantuan),
         pengumuman: mergeModuleLists(this.store.pengumuman, [], merged.pengumuman),
@@ -1180,7 +1562,7 @@ class MqttSyncEngine {
         this.store.warga,
         payload.list as Warga[],
         this.store.tombstones.warga,
-        (w) => (w.noKK ? `kk_${String(w.noKK).trim()}` : null)
+        getValidWargaSecondaryKey
       );
       this.store = { ...this.store, warga: merged, lastSyncedAt: new Date().toISOString() };
       changed = true;
@@ -1225,7 +1607,6 @@ class MqttSyncEngine {
       this.store = { ...this.store, laporan: merged, lastSyncedAt: new Date().toISOString() };
       changed = true;
     } else if (mod === 'accounts' && Array.isArray(payload?.list)) {
-      this.hasReceivedBrokerAccounts = true;
       const merged = mergeAccountsWithSeeds(
         this.store.accounts,
         payload.list as AdminRTAccount[],
@@ -1273,115 +1654,272 @@ class MqttSyncEngine {
     }
 
     if (changed) {
+      this.absorbStoreTimestamps(this.store);
       this.saveStoreToLocal();
       this.notifyStore();
-      if (this.client?.connected && this.dirtyTopics.size === 0) {
-        this.connectionState = 'connected';
-      }
       this.notifyStatus();
     }
   }
 
   private buildTopicPayload(mod: MqttModuleTopic): string {
-    const now = new Date().toISOString();
+    const now = this.nextSafeTimestampIso();
+    const senderId = this.instanceId;
     switch (mod) {
       case 'warga':
-        return JSON.stringify({ list: this.store.warga, updatedAt: now });
+        return JSON.stringify({ list: this.store.warga, updatedAt: now, senderId });
       case 'transactions':
-        return JSON.stringify({ list: this.store.transactions, updatedAt: now });
+        return JSON.stringify({ list: this.store.transactions, updatedAt: now, senderId });
       case 'bantuan':
-        return JSON.stringify({ list: this.store.bantuan, updatedAt: now });
+        return JSON.stringify({ list: this.store.bantuan, updatedAt: now, senderId });
       case 'pengumuman':
-        return JSON.stringify({ list: this.store.pengumuman, updatedAt: now });
+        return JSON.stringify({ list: this.store.pengumuman, updatedAt: now, senderId });
       case 'dokumen':
-        return JSON.stringify({ list: this.store.dokumen, updatedAt: now });
+        return JSON.stringify({ list: this.store.dokumen, updatedAt: now, senderId });
       case 'laporan':
-        return JSON.stringify({ list: this.store.laporan, updatedAt: now });
+        return JSON.stringify({ list: this.store.laporan, updatedAt: now, senderId });
       case 'accounts':
-        return JSON.stringify({ list: this.store.accounts, updatedAt: now });
+        return JSON.stringify({ list: this.store.accounts, updatedAt: now, senderId });
       case 'settings':
-        return JSON.stringify(this.store.settings);
+        return JSON.stringify({ ...this.store.settings, senderId });
       case 'notifications':
-        return JSON.stringify({ list: this.store.notifications, updatedAt: now });
+        return JSON.stringify({ list: this.store.notifications, updatedAt: now, senderId });
       case 'audit_logs':
-        return JSON.stringify({ list: this.store.audit_logs, updatedAt: now });
+        return JSON.stringify({ list: this.store.audit_logs, updatedAt: now, senderId });
       case 'tombstones':
-        return JSON.stringify({ map: this.store.tombstones, updatedAt: now });
+        return JSON.stringify({ map: this.store.tombstones, updatedAt: now, senderId });
     }
   }
 
-  private async publishSingleTopic(mod: MqttModuleTopic): Promise<boolean> {
-    if (!this.client || !this.client.connected) return false;
+  private async publishSingleTopicToSlot(slot: BrokerSlot, mod: MqttModuleTopic): Promise<boolean> {
+    if (!slot.client || !slot.client.connected) return false;
     const topic = `${MQTT_TOPIC_PREFIX}${mod}`;
     const payload = this.buildTopicPayload(mod);
+    if (payload.length > MAX_SAFE_MQTT_PAYLOAD_BYTES) {
+      console.warn(
+        `Payload topik ${mod} (${Math.round(payload.length / 1024)} KB) melebihi batas aman broker publik MQTT.`
+      );
+      if (mod === 'dokumen') {
+        // Trim oversized dataBase64 inside dokumen cloud sync fallback metadata if too huge
+        const compactList = this.store.dokumen.map((d) =>
+          d.dataBase64 && d.dataBase64.length > 180_000
+            ? { ...d, dataBase64: '' }
+            : d
+        );
+        const compactPayload = JSON.stringify({
+          list: compactList,
+          updatedAt: this.nextSafeTimestampIso(),
+          senderId: this.instanceId,
+        });
+        if (compactPayload.length <= MAX_SAFE_MQTT_PAYLOAD_BYTES) {
+          return this.rawPublishWithTimeout(slot, topic, compactPayload);
+        }
+      }
+      return false;
+    }
+    return this.rawPublishWithTimeout(slot, topic, payload);
+  }
+
+  private rawPublishWithTimeout(
+    slot: BrokerSlot,
+    topic: string,
+    payload: string
+  ): Promise<boolean> {
+    const client = slot.client;
+    if (!client || !client.connected) return Promise.resolve(false);
+
     return new Promise<boolean>((resolve) => {
+      let settled = false;
+      const done = (ok: boolean, timedOut = false) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(ackTimer);
+        if (ok) {
+          slot.lastActivityAt = Date.now();
+        } else if (timedOut && slot.client === client) {
+          // Half-open/stale socket detected on tablet -> reconnect cleanly
+          this.scheduleSlotReconnect(
+            slot,
+            800,
+            `Publish timeout ke ${slot.url}, menyambungkan ulang...`
+          );
+        }
+        resolve(ok);
+      };
+
+      const ackTimer = setTimeout(() => {
+        done(false, true);
+      }, PUBLISH_ACK_TIMEOUT_MS);
+
       try {
-        this.client!.publish(topic, payload, { retain: true, qos: 1 }, (err) => {
-          if (err) {
-            resolve(false);
-          } else {
-            resolve(true);
-          }
+        client.publish(topic, payload, { retain: true, qos: 1 }, (err) => {
+          done(!err, false);
         });
       } catch {
-        resolve(false);
+        done(false, false);
       }
     });
   }
 
-  public async publishTopics(topics: MqttModuleTopic[]): Promise<boolean> {
-    const unique = Array.from(new Set(topics));
-    for (const t of unique) {
-      this.dirtyTopics.add(t);
-    }
-    this.saveDirtyToLocal();
-
-    if (!this.client?.connected) {
-      this.connectionState = 'offline';
-      this.notifyStatus();
-      return false;
-    }
-
-    this.connectionState = 'syncing';
-    this.notifyStatus();
-
+  private async publishTopicsToSlot(slot: BrokerSlot, topics: MqttModuleTopic[]): Promise<boolean> {
+    if (!slot.client?.connected) return false;
     let allOk = true;
-    for (const mod of unique) {
-      const ok = await this.publishSingleTopic(mod);
+    for (const mod of topics) {
+      const ok = await this.publishSingleTopicToSlot(slot, mod);
       if (ok) {
-        this.dirtyTopics.delete(mod);
+        slot.dirtyTopics.delete(mod);
       } else {
         allOk = false;
       }
     }
-
-    this.saveDirtyToLocal();
-    if (allOk && this.dirtyTopics.size === 0) {
-      this.store = { ...this.store, lastSyncedAt: new Date().toISOString() };
-      this.saveStoreToLocal();
-      this.connectionState = 'connected';
-      this.lastError = null;
-    } else {
-      this.connectionState = this.client?.connected ? 'syncing' : 'offline';
-    }
-    this.notifyStatus();
     return allOk;
   }
 
+  private async flushSlotDirtyTopics(slot: BrokerSlot): Promise<boolean> {
+    if (slot.dirtyTopics.size === 0 || !slot.client?.connected) return false;
+    const topics = Array.from(slot.dirtyTopics);
+    const ok = await this.publishTopicsToSlot(slot, topics);
+    this.recomputeGlobalDirtyFromSlots();
+    this.notifyStatus();
+    return ok;
+  }
+
+  private recomputeGlobalDirtyFromSlots() {
+    // A topic is globally pending ONLY if NO ready broker has received it yet,
+    // OR if all brokers still have it dirty.
+    const nextGlobal = new Set<MqttModuleTopic>();
+    for (const mod of ALL_MODULE_TOPICS) {
+      const ackedByAnySlot = this.slots.some((s) => s.connected && !s.dirtyTopics.has(mod));
+      const dirtyAnywhere = this.slots.some((s) => s.dirtyTopics.has(mod));
+      if (dirtyAnywhere && !ackedByAnySlot) {
+        nextGlobal.add(mod);
+      }
+    }
+    this.globalDirtyTopics = nextGlobal;
+    this.saveDirtyToLocal();
+  }
+
+  public async publishTopics(topics: MqttModuleTopic[]): Promise<boolean> {
+    const unique = Array.from(new Set(topics));
+    if (unique.length === 0) return true;
+
+    for (const t of unique) {
+      this.globalDirtyTopics.add(t);
+      for (const slot of this.slots) {
+        slot.dirtyTopics.add(t);
+      }
+    }
+    this.saveDirtyToLocal();
+
+    const connectedSlots = this.slots.filter((s) => s.client?.connected);
+    if (connectedSlots.length === 0) {
+      // Trigger reconnect if browser reports online
+      if (typeof navigator === 'undefined' || navigator.onLine !== false) {
+        for (const slot of this.slots) {
+          if (!slot.connecting && !slot.reconnectTimer) {
+            this.connectSlot(slot);
+          }
+        }
+      }
+      this.notifyStatus();
+      return false;
+    }
+
+    this.publishInFlightCount += 1;
+    this.notifyStatus();
+
+    try {
+      const slotResults = await Promise.all(
+        connectedSlots.map(async (slot) => {
+          let allSlotOk = true;
+          for (const mod of unique) {
+            const ok = await this.publishSingleTopicToSlot(slot, mod);
+            if (ok) {
+              slot.dirtyTopics.delete(mod);
+            } else {
+              allSlotOk = false;
+            }
+          }
+          return allSlotOk;
+        })
+      );
+
+      // A topic is considered synced if at least one connected broker confirmed PUBACK for EVERY topic
+      const syncedAtLeastOneBroker = unique.every((mod) =>
+        this.slots.some((s) => s.connected && !s.dirtyTopics.has(mod))
+      );
+
+      this.recomputeGlobalDirtyFromSlots();
+      if (syncedAtLeastOneBroker || slotResults.some(Boolean)) {
+        this.store = { ...this.store, lastSyncedAt: new Date().toISOString() };
+        this.saveStoreToLocal();
+        this.lastError = null;
+      }
+      return syncedAtLeastOneBroker;
+    } finally {
+      this.publishInFlightCount = Math.max(0, this.publishInFlightCount - 1);
+      this.notifyStatus();
+    }
+  }
+
   public async flushDirtyTopics(): Promise<boolean> {
-    if (this.dirtyTopics.size === 0) return true;
-    return this.publishTopics(Array.from(this.dirtyTopics));
+    const unionDirty = new Set<MqttModuleTopic>(this.globalDirtyTopics);
+    for (const slot of this.slots) {
+      for (const t of slot.dirtyTopics) unionDirty.add(t);
+    }
+    if (unionDirty.size === 0) return true;
+    return this.publishTopics(Array.from(unionDirty));
   }
 
   public async forceSyncNow(): Promise<boolean> {
-    if (!this.client?.connected) {
+    const connectedSlots = this.slots.filter((s) => s.client?.connected);
+    if (connectedSlots.length === 0) {
       this.reconnectNow();
       return false;
     }
-    if (this.dirtyTopics.size > 0) {
-      return this.flushDirtyTopics();
+
+    // 1. Re-subscribe on all connected brokers to pull latest retained state
+    await Promise.all(
+      connectedSlots.map(
+        (slot) =>
+          new Promise<void>((resolve) => {
+            try {
+              slot.client?.subscribe(`${MQTT_TOPIC_PREFIX}#`, { qos: 1 }, () => {
+                resolve();
+              });
+            } catch {
+              resolve();
+            }
+          })
+      )
+    );
+
+    // Give retained messages ~400ms to arrive and merge cleanly
+    await new Promise((r) => setTimeout(r, 400));
+
+    // Also wake any disconnected slot
+    for (const slot of this.slots) {
+      if (!slot.client?.connected && !slot.connecting) {
+        this.connectSlot(slot);
+      }
     }
-    return this.publishTopics(['accounts']);
+
+    // 2. Push any dirty topics, plus all non-empty core modules so both brokers are healed
+    const topicsToPush = new Set<MqttModuleTopic>(['accounts', 'settings']);
+    for (const t of this.globalDirtyTopics) topicsToPush.add(t);
+    for (const slot of this.slots) {
+      for (const t of slot.dirtyTopics) topicsToPush.add(t);
+    }
+    if (this.store.warga.length > 0) topicsToPush.add('warga');
+    if (this.store.transactions.length > 0) topicsToPush.add('transactions');
+    if (this.store.bantuan.length > 0) topicsToPush.add('bantuan');
+    if (this.store.pengumuman.length > 0) topicsToPush.add('pengumuman');
+    if (this.store.laporan.length > 0) topicsToPush.add('laporan');
+    if (this.store.notifications.length > 0) topicsToPush.add('notifications');
+    if (Object.values(this.store.tombstones).some((arr) => arr.length > 0)) {
+      topicsToPush.add('tombstones');
+    }
+
+    return this.publishTopics(Array.from(topicsToPush));
   }
 
   public async mutate(
@@ -1396,7 +1934,7 @@ class MqttSyncEngine {
       notification?: Omit<AppNotification, 'id' | 'createdAt' | 'rwId'>;
     }
   ): Promise<{ ok: boolean; synced: boolean; store: MqttDatabaseStore }> {
-    const nowIso = new Date().toISOString();
+    const nowIso = this.nextSafeTimestampIso();
     const draft: MqttDatabaseStore = {
       ...this.store,
       warga: [...this.store.warga],
@@ -1464,8 +2002,18 @@ class MqttSyncEngine {
     }
 
     this.store = draft;
+    this.absorbStoreTimestamps(this.store);
     this.saveStoreToLocal();
     this.notifyStore();
+
+    try {
+      this.broadcastChannel?.postMessage({
+        type: 'store_updated',
+        senderId: this.instanceId,
+      });
+    } catch {
+      // ignore broadcast errors
+    }
 
     const synced = await this.publishTopics(Array.from(touched));
     return { ok: true, synced, store: this.store };

@@ -752,7 +752,10 @@ export default function App() {
       return;
     }
 
-    const newId = toValidDocId('b_' + Date.now(), 'b');
+    const newId = toValidDocId(
+      `b_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      'b'
+    );
     const actorName = currentUser?.username || 'system';
     const res = await mqttSync.mutate(
       (draft, nowIso) => {
@@ -864,7 +867,10 @@ export default function App() {
       return;
     }
 
-    const newId = toValidDocId('doc_' + Date.now(), 'doc');
+    const newId = toValidDocId(
+      `doc_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      'doc'
+    );
     const actorName = currentUser?.username || 'system';
     const res = await mqttSync.mutate(
       (draft, nowIso) => {
@@ -1585,7 +1591,10 @@ export default function App() {
       };
     }
 
-    const newId = toValidDocId('w_' + Date.now(), 'w');
+    const newId = toValidDocId(
+      `w_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      'w'
+    );
     const actorName = currentUser?.username || 'system';
     let createdWarga: Warga | undefined;
 
@@ -2396,7 +2405,10 @@ export default function App() {
           )
         : ['SEMUA'];
 
-    const newId = toValidDocId('p_' + Date.now(), 'p');
+    const newId = toValidDocId(
+      `p_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      'p'
+    );
     const actorName = currentUser?.username || 'system';
     const resolvedRtScope =
       currentUser?.role === 'admin' && assignedRT
@@ -2500,7 +2512,10 @@ export default function App() {
       setCloudError('Hanya Super Admin RW 05 yang dapat menambah akun Admin RT.');
       return;
     }
-    const newId = toValidDocId('adm_' + Date.now(), 'adm');
+    const newId = toValidDocId(
+      `adm_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      'adm'
+    );
     const actorName = currentUser?.username || 'adminrw05';
     const rtCode = normalizeRTCode(acc.rt) || '08';
     const res = await mqttSync.mutate(
